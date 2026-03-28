@@ -160,7 +160,21 @@ export interface WhatsAppInboundMessage {
       id: string;
       title: string;
     };
-    type: "button_reply" | "list_reply";
+    /**
+     * WhatsApp Flow completion reply.
+     * Sent when a user submits a Flow form.
+     *
+     * @see https://developers.facebook.com/docs/whatsapp/flows/reference/flowjson#nfm-reply
+     */
+    nfm_reply?: {
+      /** JSON string of submitted form values, including the `flow_token`. */
+      response_json: string;
+      /** Human-readable confirmation, usually "Sent". */
+      body: string;
+      /** Flow name identifier. */
+      name: string;
+    };
+    type: "button_reply" | "list_reply" | "nfm_reply";
   };
   /** Location message content */
   location?: {

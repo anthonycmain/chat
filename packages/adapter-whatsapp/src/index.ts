@@ -11,6 +11,7 @@ import type {
   FetchResult,
   FormattedContent,
   Logger,
+  ModalElement,
   RawMessage,
   ReactionEvent,
   StreamChunk,
@@ -26,6 +27,14 @@ import {
   Message,
 } from "chat";
 import { cardToWhatsApp, decodeWhatsAppCallbackData } from "./cards";
+import {
+  decodeFlowToken,
+  encodeFlowToken,
+  modalToWhatsAppFlow,
+  type WhatsAppFlowCreateResponse,
+  type WhatsAppFlowJson,
+  type WhatsAppFlowOutbound,
+} from "./flows";
 import { WhatsAppFormatConverter } from "./markdown";
 import type {
   WhatsAppAdapterConfig,
@@ -83,6 +92,17 @@ export function splitMessage(text: string): string[] {
   return chunks;
 }
 
+export type {
+  WhatsAppFlowJson,
+  WhatsAppFlowOutbound,
+} from "./flows";
+
+// Re-export flow helpers for advanced use
+export {
+  decodeFlowToken,
+  encodeFlowToken,
+  modalToWhatsAppFlow,
+} from "./flows";
 // Re-export types
 export type {
   WhatsAppAdapterConfig,
@@ -129,6 +149,11 @@ export class WhatsAppAdapter
   private readonly logger: Logger;
   private _botUserId: string | null = null;
   private readonly formatConverter = new WhatsAppFormatConverter();
+  /**
+   * Cache mapping modal callbackId → WhatsApp Flow ID.
+   * Avoids creating duplicate flows for the same modal definition.
+   */
+  private readonly flowCache = new Map<string, string>();
 
   /** Bot user ID used for self-message detection */
   get botUserId(): string | undefined {
@@ -296,6 +321,16 @@ export class WhatsAppAdapter
       return;
     }
 
+    // Handle WhatsApp Flow completions (nfm_reply) before generic interactive handling
+    if (
+      inbound.type === "interactive" &&
+      inbound.interactive?.type === "nfm_reply" &&
+      inbound.interactive.nfm_reply
+    ) {
+      this.handleFlowCompletion(inbound, contact, phoneNumberId, options);
+      return;
+    }
+
     // Handle interactive message replies (button clicks)
     if (inbound.type === "interactive" && inbound.interactive) {
       this.handleInteractiveReply(inbound, contact, phoneNumberId, options);
@@ -416,6 +451,9 @@ export class WhatsAppAdapter
         adapter: this,
         actionId,
         value: value ?? fallbackValue,
+        // triggerId is set to threadId so that ActionEvent.openModal() knows
+        // which conversation to send the WhatsApp Flow message to.
+        triggerId: threadId,
         user: {
           userId: inbound.from,
           userName: contact?.profile.name || inbound.from,
@@ -454,6 +492,9 @@ export class WhatsAppAdapter
         adapter: this,
         actionId: inbound.button.payload,
         value: inbound.button.text,
+        // triggerId is set to threadId so that ActionEvent.openModal() knows
+        // which conversation to send the WhatsApp Flow message to.
+        triggerId: threadId,
         user: {
           userId: inbound.from,
           userName: contact?.profile.name || inbound.from,
@@ -1152,6 +1193,265 @@ export class WhatsAppAdapter
     }
 
     return response.json() as Promise<T>;
+  }
+
+  // =============================================================================
+  // WhatsApp Flows (modal forms)
+  // =============================================================================
+
+  /**
+   * Open a modal form via WhatsApp Flows.
+   *
+   * Converts the ModalElement to a WhatsApp Flow JSON document, creates and
+   * publishes the flow via the Flows Management API (caching the flow ID by
+   * callbackId), then sends an interactive flow trigger message to the user.
+   *
+   * When the user submits the form, WhatsApp delivers an `nfm_reply` webhook
+   * which is routed to `chat.onModalSubmit()` handlers.
+   *
+   * The `triggerId` parameter carries the threadId for WhatsApp (no native
+   * trigger-ID concept exists on this platform).
+   *
+   * @see https://developers.facebook.com/docs/whatsapp/flows
+   */
+  async openModal(
+    triggerId: string,
+    modal: ModalElement,
+    contextId?: string
+  ): Promise<{ viewId: string }> {
+    // For WhatsApp, triggerId carries the threadId (set by handleInteractiveReply)
+    const threadId = triggerId;
+
+    // Get or create the WhatsApp Flow for this modal definition
+    let flowId = this.flowCache.get(modal.callbackId);
+    if (!flowId) {
+      flowId = await this.createAndPublishFlow(modal);
+      this.flowCache.set(modal.callbackId, flowId);
+    }
+
+    // Encode context into the flow token so it survives the round-trip
+    const flowToken = encodeFlowToken(contextId ?? "", modal.callbackId);
+
+    await this.sendFlowMessage(threadId, flowId, modal, flowToken);
+
+    return { viewId: flowToken };
+  }
+
+  /**
+   * Handle a WhatsApp Flow completion (nfm_reply).
+   *
+   * Parses the submitted form values from `response_json`, decodes the flow
+   * token to recover contextId and callbackId, then dispatches a modal-submit
+   * event via `chat.processModalSubmit()`.
+   */
+  private handleFlowCompletion(
+    inbound: WhatsAppInboundMessage,
+    contact: WhatsAppContact | undefined,
+    phoneNumberId: string,
+    options?: WebhookOptions
+  ): void {
+    if (!(this.chat && inbound.interactive?.nfm_reply)) {
+      return;
+    }
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(
+        inbound.interactive.nfm_reply.response_json
+      ) as Record<string, unknown>;
+    } catch {
+      this.logger.warn(
+        "WhatsApp Flow: failed to parse nfm_reply response_json",
+        {
+          messageId: inbound.id,
+          phoneNumberId,
+        }
+      );
+      return;
+    }
+
+    const { flow_token: flowToken, ...rest } = parsed;
+
+    if (typeof flowToken !== "string") {
+      this.logger.warn("WhatsApp Flow: nfm_reply missing flow_token", {
+        messageId: inbound.id,
+        phoneNumberId,
+      });
+      return;
+    }
+
+    const decoded = decodeFlowToken(flowToken);
+    if (!decoded) {
+      this.logger.warn("WhatsApp Flow: unrecognised flow_token, ignoring", {
+        flowToken,
+        messageId: inbound.id,
+        phoneNumberId,
+      });
+      return;
+    }
+
+    // Coerce all values to strings to match ModalSubmitEvent.values shape
+    const values: Record<string, string> = {};
+    for (const [key, val] of Object.entries(rest)) {
+      values[key] = typeof val === "string" ? val : JSON.stringify(val);
+    }
+
+    const user: Author = {
+      userId: inbound.from,
+      userName: contact?.profile.name ?? inbound.from,
+      fullName: contact?.profile.name ?? inbound.from,
+      isBot: false,
+      isMe: false,
+    };
+
+    this.chat.processModalSubmit(
+      {
+        adapter: this,
+        callbackId: decoded.callbackId,
+        privateMetadata: undefined,
+        raw: inbound,
+        user,
+        values,
+        viewId: flowToken,
+      },
+      decoded.contextId || undefined,
+      options
+    );
+  }
+
+  /**
+   * Create a WhatsApp Flow from a ModalElement and publish it.
+   *
+   * Steps:
+   * 1. POST to the Flows API to create a flow and get its ID
+   * 2. Upload the generated Flow JSON as an asset
+   * 3. Publish the flow so it can be sent to users
+   *
+   * @see https://developers.facebook.com/docs/whatsapp/flows/reference/flowsapi
+   */
+  private async createAndPublishFlow(modal: ModalElement): Promise<string> {
+    // Step 1: Create the flow
+    const createResponse =
+      await this.graphApiRequest<WhatsAppFlowCreateResponse>(
+        `/${this.phoneNumberId}/flows`,
+        { name: modal.callbackId, categories: ["OTHER"] }
+      );
+    const flowId = createResponse.id;
+
+    // Step 2: Upload the flow JSON asset
+    const flowJson: WhatsAppFlowJson = modalToWhatsAppFlow(modal);
+    const formData = new FormData();
+    formData.append("asset_type", "FLOW_JSON");
+    formData.append("name", "flow.json");
+    formData.append(
+      "file",
+      new Blob([JSON.stringify(flowJson)], { type: "application/json" }),
+      "flow.json"
+    );
+
+    const uploadResponse = await fetch(`${this.graphApiUrl}/${flowId}/assets`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${this.accessToken}` },
+      body: formData,
+    });
+    if (!uploadResponse.ok) {
+      const err = await uploadResponse.text();
+      throw new Error(
+        `WhatsApp Flows: failed to upload flow asset: ${uploadResponse.status} ${err}`
+      );
+    }
+
+    // Step 3: Publish the flow
+    const publishResponse = await fetch(
+      `${this.graphApiUrl}/${flowId}/publish`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({}),
+      }
+    );
+    if (!publishResponse.ok) {
+      const err = await publishResponse.text();
+      throw new Error(
+        `WhatsApp Flows: failed to publish flow: ${publishResponse.status} ${err}`
+      );
+    }
+
+    this.logger.info("WhatsApp Flow created and published", {
+      callbackId: modal.callbackId,
+      flowId,
+    });
+
+    return flowId;
+  }
+
+  /**
+   * Send a WhatsApp Flow trigger message to a user.
+   *
+   * The flow_token encodes the contextId and callbackId so they survive the
+   * round-trip through the user's device back to the nfm_reply webhook.
+   */
+  private async sendFlowMessage(
+    threadId: string,
+    flowId: string,
+    modal: ModalElement,
+    flowToken: string
+  ): Promise<RawMessage<WhatsAppRawMessage>> {
+    const { userWaId } = this.decodeThreadId(threadId);
+
+    const payload: WhatsAppFlowOutbound = {
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      to: userWaId,
+      type: "interactive",
+      interactive: {
+        type: "flow",
+        body: { text: modal.title },
+        action: {
+          name: "flow",
+          parameters: {
+            flow_message_version: "3",
+            flow_token: flowToken,
+            flow_id: flowId,
+            flow_cta: modal.submitLabel ?? "Open",
+            flow_action: "navigate",
+            flow_action_payload: {
+              screen: "MAIN",
+              data: {},
+            },
+          },
+        },
+      },
+    };
+
+    const response = await this.graphApiRequest<WhatsAppSendResponse>(
+      `/${this.phoneNumberId}/messages`,
+      payload
+    );
+
+    if (!(response.messages?.length && response.messages[0]?.id)) {
+      throw new Error(
+        "WhatsApp API did not return a message ID for flow message"
+      );
+    }
+    const messageId = response.messages[0].id;
+
+    return {
+      id: messageId,
+      threadId,
+      raw: {
+        message: {
+          id: messageId,
+          from: this.phoneNumberId,
+          timestamp: String(Math.floor(Date.now() / 1000)),
+          type: "interactive",
+        },
+        phoneNumberId: this.phoneNumberId,
+      },
+    };
   }
 
   /**
